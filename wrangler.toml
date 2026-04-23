@@ -1,0 +1,12 @@
+name = "gurney-reporead-mcp"
+main = "src/index.js"
+compatibility_date = "2026-04-23"
+
+[vars]
+GITHUB_OWNER = "allengurney"
+GITHUB_REPO = "gurney-genealogy"
+DEFAULT_REF = "main"
+
+# Optional. Leave blank / unset for no auth.
+# Set with:
+# wrangler secret put MCP_BEARER_TOKEN
