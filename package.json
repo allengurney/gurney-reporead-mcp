@@ -1,0 +1,14 @@
+{
+  "name": "gurney-reporead-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Read-only MCP-style Cloudflare Worker for exact-file access to allengurney/gurney-genealogy.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
