@@ -34,6 +34,23 @@ const TEXT_EXTENSIONS = new Set([
 
 const MAX_FULL_FILE_BYTES_DEFAULT = 900_000;
 const MAX_SEARCH_RESULTS_DEFAULT = 25;
+const MAX_BINARY_FILE_BYTES_DEFAULT = 12_000_000;
+
+const BINARY_MIME_BY_EXTENSION = {
+  ".pdf": "application/pdf",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".zip": "application/zip"
+};
 
 export default {
   async fetch(request, env, ctx) {
@@ -162,6 +179,12 @@ async function callTool(name, args, env, request) {
     case "read_file_exact":
       return readFileExact(args, env);
 
+    case "read_binary_file_base64":
+      return readBinaryFileBase64(args, env);
+
+    case "get_raw_download_url":
+      return getRawDownloadUrl(args, env);
+
     case "read_file_range":
       return readFileRange(args, env);
 
@@ -220,6 +243,20 @@ async function readFileExact(args, env) {
     throw new Error(`Path is not a file: ${path}`);
   }
 
+  if (!isLikelyTextPath(path)) {
+    return {
+      ok: false,
+      error: "not_text_file",
+      message: "read_file_exact is for text files only. Use read_binary_file_base64 or get_raw_download_url for binary files.",
+      repo: repoName(env),
+      ref,
+      path,
+      blob_sha: file.sha,
+      bytes: file.size || 0,
+      suggested_tools: ["read_binary_file_base64", "get_raw_download_url"]
+    };
+  }
+
   const bytes = file.size || 0;
   if (bytes > maxBytes) {
     return {
@@ -235,6 +272,20 @@ async function readFileExact(args, env) {
   }
 
   const content = decodeGitHubContent(file);
+  if (!content && bytes > 0) {
+    return {
+      ok: false,
+      error: "empty_content_from_github",
+      message: "GitHub returned metadata without payload, usually because this is a binary or larger file. Use read_binary_file_base64.",
+      repo: repoName(env),
+      ref,
+      path,
+      blob_sha: file.sha,
+      bytes,
+      suggested_tools: ["read_binary_file_base64", "get_raw_download_url"]
+    };
+  }
+
   const lines = splitLines(content);
 
   return {
@@ -248,6 +299,73 @@ async function readFileExact(args, env) {
     line_count: lines.length,
     content_sha256: await sha256Hex(content),
     content
+  };
+}
+
+async function readBinaryFileBase64(args, env) {
+  const path = requirePath(args.path);
+  const ref = cleanRef(args.ref || env.DEFAULT_REF || "main");
+  const maxBytes = Number(args.max_bytes || MAX_BINARY_FILE_BYTES_DEFAULT);
+
+  const meta = await getRepoFile(env, path, ref);
+
+  if (meta.type !== "file") {
+    throw new Error(`Path is not a file: ${path}`);
+  }
+
+  const bytes = meta.size || 0;
+  if (bytes > maxBytes) {
+    return {
+      ok: false,
+      error: "binary_file_too_large",
+      message: `File is ${bytes} bytes, exceeding max_bytes=${maxBytes}. Use get_raw_download_url or a local/code-agent workflow.`,
+      repo: repoName(env),
+      ref,
+      path,
+      blob_sha: meta.sha,
+      bytes,
+      download_url: meta.download_url || null
+    };
+  }
+
+  const raw = await getRepoFileRawArrayBuffer(env, path, ref);
+  const contentBase64 = arrayBufferToBase64(raw.arrayBuffer);
+
+  return {
+    ok: true,
+    mode: "binary_base64",
+    repo: repoName(env),
+    ref,
+    path,
+    blob_sha: meta.sha,
+    bytes: raw.arrayBuffer.byteLength,
+    mime_type: inferMimeType(path, raw.contentType),
+    content_sha256: await sha256HexBytes(raw.arrayBuffer),
+    content_base64: contentBase64
+  };
+}
+
+async function getRawDownloadUrl(args, env) {
+  const path = requirePath(args.path);
+  const ref = cleanRef(args.ref || env.DEFAULT_REF || "main");
+
+  const meta = await getRepoFile(env, path, ref);
+
+  if (meta.type !== "file") {
+    throw new Error(`Path is not a file: ${path}`);
+  }
+
+  return {
+    ok: true,
+    mode: "raw_download_url",
+    repo: repoName(env),
+    ref,
+    path,
+    blob_sha: meta.sha,
+    bytes: meta.size || 0,
+    mime_type: inferMimeType(path, null),
+    download_url: meta.download_url || `https://raw.githubusercontent.com/${repoName(env)}/${encodeURIComponent(ref)}/${encodePathForGitHub(path)}`,
+    note: "GitHub download_url values can expire; request a fresh URL when needed."
   };
 }
 
@@ -607,6 +725,34 @@ async function githubJson(env, path) {
   return res.json();
 }
 
+async function getRepoFileRawArrayBuffer(env, path, ref) {
+  const repo = repoName(env);
+  const encoded = encodePathForGitHub(path);
+  const apiPath = `/repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(ref)}`;
+  const url = `https://api.github.com${apiPath}`;
+
+  const headers = {
+    "Accept": "application/vnd.github.raw+json",
+    "User-Agent": "gurney-reporead-mcp"
+  };
+
+  if (env.GITHUB_TOKEN) {
+    headers.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
+  }
+
+  const res = await fetch(url, { headers });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`GitHub raw API error ${res.status} for ${apiPath}: ${text.slice(0, 500)}`);
+  }
+
+  return {
+    arrayBuffer: await res.arrayBuffer(),
+    contentType: res.headers.get("content-type")
+  };
+}
+
 function decodeGitHubContent(file) {
   if (!file.content) return "";
   if (file.encoding !== "base64") {
@@ -647,6 +793,31 @@ function toolDefinitions() {
           path: { type: "string", description: "Repo-relative path." },
           ref: { type: "string", description: "Git ref/branch/SHA. Defaults to main." },
           max_bytes: { type: "number", description: "Safety limit for returned bytes." }
+        }
+      }
+    },
+    {
+      name: "read_binary_file_base64",
+      description: "Read a binary repository file by exact repo-relative path and return a base64 payload. Use for PDFs, images, scans, Office files, and other non-text assets.",
+      inputSchema: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          path: { type: "string", description: "Repo-relative path." },
+          ref: { type: "string", description: "Git ref/branch/SHA. Defaults to main." },
+          max_bytes: { type: "number", description: "Safety limit for returned binary bytes. Defaults to 12 MB." }
+        }
+      }
+    },
+    {
+      name: "get_raw_download_url",
+      description: "Return a fresh GitHub raw download URL and file metadata for a repository file. Use when the client or code agent can download the file itself.",
+      inputSchema: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          path: { type: "string", description: "Repo-relative path." },
+          ref: { type: "string", description: "Git ref/branch/SHA. Defaults to main." }
         }
       }
     },
@@ -824,6 +995,21 @@ function cleanPath(path) {
   return p;
 }
 
+function extensionOf(path) {
+  const clean = String(path || "").toLowerCase().split("?")[0].split("#")[0];
+  const idx = clean.lastIndexOf(".");
+  return idx >= 0 ? clean.slice(idx) : "";
+}
+
+function isLikelyTextPath(path) {
+  return TEXT_EXTENSIONS.has(extensionOf(path));
+}
+
+function inferMimeType(path, fallback) {
+  const ext = extensionOf(path);
+  return BINARY_MIME_BY_EXTENSION[ext] || fallback || "application/octet-stream";
+}
+
 function requirePath(path) {
   const p = cleanPath(path);
   if (!p) throw new Error("path is required");
@@ -919,6 +1105,26 @@ function resolveRelativePath(fromFile, href) {
 async function sha256Hex(text) {
   const bytes = new TextEncoder().encode(text);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map(b => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function arrayBufferToBase64(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+
+  return btoa(binary);
+}
+
+async function sha256HexBytes(arrayBuffer) {
+  const digest = await crypto.subtle.digest("SHA-256", arrayBuffer);
   return [...new Uint8Array(digest)]
     .map(b => b.toString(16).padStart(2, "0"))
     .join("");
